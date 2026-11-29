@@ -15,12 +15,15 @@ class BackupJob:
     username: str = ""
     password: str = ""
     warn_older_than_hours: int = 24
+    cleanup_source: bool = False
     robocopy_flags: List[str] = field(default_factory=lambda: ["/xo", "/s", "/nfl", "/np", "/r:2", "/w:5"])
 
 @dataclass
 class RetentionConfig:
     enabled: bool = False
     delete_files_older_than_days: int = 90
+    source_cleanup_enabled: bool = False
+    source_delete_files_older_than_days: int = 30
 
 @dataclass
 class AppConfig:
@@ -98,14 +101,17 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
             username=j.get("username", ""),
             password=j.get("password", ""),
             warn_older_than_hours=j.get("warn_older_than_hours", 24),
+            cleanup_source=j.get("cleanup_source", False),
             robocopy_flags=j.get("robocopy_flags", ["/xo", "/s", "/nfl", "/np", "/r:2", "/w:5"])
         ))
 
     # Load retention
-    ret_data = data["retention"]
+    ret_data = data.get("retention", {})
     retention = RetentionConfig(
-        enabled=ret_data["enabled"],
-        delete_files_older_than_days=ret_data["delete_files_older_than_days"]
+        enabled=ret_data.get("enabled", False),
+        delete_files_older_than_days=ret_data.get("delete_files_older_than_days", 90),
+        source_cleanup_enabled=ret_data.get("source_cleanup_enabled", False),
+        source_delete_files_older_than_days=ret_data.get("source_delete_files_older_than_days", 30)
     )
 
     return AppConfig(
@@ -138,6 +144,7 @@ def save_config(app_config: AppConfig, config_path: Optional[str] = None) -> Non
             "username": job.username,
             "password": job.password,
             "warn_older_than_hours": job.warn_older_than_hours,
+            "cleanup_source": job.cleanup_source,
             "robocopy_flags": job.robocopy_flags
         })
 
@@ -150,7 +157,9 @@ def save_config(app_config: AppConfig, config_path: Optional[str] = None) -> Non
         "jobs": jobs_list,
         "retention": {
             "enabled": app_config.retention.enabled,
-            "delete_files_older_than_days": app_config.retention.delete_files_older_than_days
+            "delete_files_older_than_days": app_config.retention.delete_files_older_than_days,
+            "source_cleanup_enabled": app_config.retention.source_cleanup_enabled,
+            "source_delete_files_older_than_days": app_config.retention.source_delete_files_older_than_days
         }
     }
 

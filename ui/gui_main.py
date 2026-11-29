@@ -9,15 +9,18 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QProgressBar, QTableWidget, QTableWidgetItem,
     QHeaderView, QTextEdit, QFrame, QMessageBox, QDialog, QListWidget,
+    QSplitter,
     QLineEdit, QCheckBox, QFormLayout, QGroupBox, QSpinBox, QTabWidget,
     QTabBar, QRadioButton, QButtonGroup, QComboBox
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize
-from PyQt6.QtGui import QFont, QIcon, QColor, QFontDatabase
+from PyQt6.QtGui import QFont, QIcon, QColor, QFontDatabase, QKeySequence, QShortcut
+
+from ui.shortcuts import AltShortcutManager
 
 from core.config_loader import load_config, save_config, AppConfig, BackupJob, RetentionConfig
 from core.copier import run_backup_job_with_progress, JobResult, ProgressUpdate
-from core.retention import run_retention_policy
+from core.retention import run_retention_policy, run_source_cleanup
 from core.dvd_tracker import (
     generate_weekly_periods, DvdWeek, CopyProgress, copy_weekly_backups,
     save_dvd_tracker, load_dvd_tracker, get_desktop_dir
@@ -66,6 +69,9 @@ QPushButton {
 }
 QPushButton:hover {
     background-color: #45475a;
+}
+QPushButton:focus {
+    border: 2px solid #89b4fa;
 }
 QPushButton#PrimaryBtn {
     background-color: #a6e3a1;
@@ -123,7 +129,7 @@ QTextEdit {
     border-radius: 10px;
     color: #a6adc8;
     font-family: 'Consolas', 'Vazirmatn', monospace;
-    font-size: 12px;
+    font-size: 14px;
 }
 QLineEdit, QListWidget {
     background-color: #1e1e2e;
@@ -225,6 +231,7 @@ class SettingsDialog(QDialog):
         self.warn_spin.setValue(24)
         self.warn_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.enabled_chk = QCheckBox("کار فعال باشد")
+        self.cleanup_src_chk = QCheckBox("پاکسازی فایل‌های قدیمی از مبدا")
 
         form_layout.addRow("نام کار:", self.name_input)
         form_layout.addRow("مسیر منبع (سورس):", self.source_input)
@@ -233,6 +240,7 @@ class SettingsDialog(QDialog):
         form_layout.addRow("رمز عبور شبکه:", self.password_input)
         form_layout.addRow("آستانه هشدار (ساعت):", self.warn_spin)
         form_layout.addRow("", self.enabled_chk)
+        form_layout.addRow("", self.cleanup_src_chk)
 
         # Save active field edits back to memory on any change
         self.name_input.textChanged.connect(self.save_current_job_fields)
@@ -242,6 +250,7 @@ class SettingsDialog(QDialog):
         self.password_input.textChanged.connect(self.save_current_job_fields)
         self.warn_spin.valueChanged.connect(self.save_current_job_fields)
         self.enabled_chk.stateChanged.connect(self.save_current_job_fields)
+        self.cleanup_src_chk.stateChanged.connect(self.save_current_job_fields)
 
         left_vbox.addWidget(self.job_group)
 
@@ -249,16 +258,25 @@ class SettingsDialog(QDialog):
         general_group = QGroupBox("تنظیمات عمومی")
         gen_form = QFormLayout(general_group)
         self.log_dir_input = QLineEdit(self.config.log_directory)
-        self.ret_chk = QCheckBox("حذف بکاپ‌های قدیمی فعال باشد")
+        self.ret_chk = QCheckBox("حذف بکاپ‌های قدیمی از مقصد فعال باشد")
         self.ret_chk.setChecked(self.config.retention.enabled)
         self.ret_days_spin = QSpinBox()
         self.ret_days_spin.setRange(1, 365)
         self.ret_days_spin.setValue(self.config.retention.delete_files_older_than_days)
         self.ret_days_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
+        self.src_clean_chk = QCheckBox("پاکسازی فایل‌های قدیمی از مبدا فعال باشد")
+        self.src_clean_chk.setChecked(self.config.retention.source_cleanup_enabled)
+        self.src_clean_days_spin = QSpinBox()
+        self.src_clean_days_spin.setRange(1, 365)
+        self.src_clean_days_spin.setValue(self.config.retention.source_delete_files_older_than_days)
+        self.src_clean_days_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
         gen_form.addRow("پوشه ذخیره لاگ:", self.log_dir_input)
         gen_form.addRow(self.ret_chk)
-        gen_form.addRow("مدت نگهداری (روز):", self.ret_days_spin)
+        gen_form.addRow("مدت نگهداری در مقصد (روز):", self.ret_days_spin)
+        gen_form.addRow(self.src_clean_chk)
+        gen_form.addRow("مدت نگهداری در مبدا (روز):", self.src_clean_days_spin)
         left_vbox.addWidget(general_group)
 
         # Save/Cancel buttons
@@ -273,6 +291,13 @@ class SettingsDialog(QDialog):
         save_hbox.addWidget(self.save_all_btn)
         save_hbox.addWidget(self.cancel_btn)
         left_vbox.addLayout(save_hbox)
+
+        self.shortcut_mgr = AltShortcutManager(self)
+        self.shortcut_mgr.register(self.add_job_btn, "N")
+        self.shortcut_mgr.register(self.del_job_btn, "D")
+        self.shortcut_mgr.register(self.save_all_btn, "S")
+        self.shortcut_mgr.register(self.cancel_btn, "C")
+        self.shortcut_mgr.register(self.jobs_list_widget, "L")
 
         main_layout.addLayout(left_vbox, stretch=2)
 
@@ -301,6 +326,7 @@ class SettingsDialog(QDialog):
         self.password_input.blockSignals(True)
         self.warn_spin.blockSignals(True)
         self.enabled_chk.blockSignals(True)
+        self.cleanup_src_chk.blockSignals(True)
 
         self.name_input.setText(job.name)
         self.source_input.setText(job.source)
@@ -309,6 +335,7 @@ class SettingsDialog(QDialog):
         self.password_input.setText(job.password)
         self.warn_spin.setValue(job.warn_older_than_hours)
         self.enabled_chk.setChecked(job.enabled)
+        self.cleanup_src_chk.setChecked(job.cleanup_source)
 
         self.name_input.blockSignals(False)
         self.source_input.blockSignals(False)
@@ -317,6 +344,7 @@ class SettingsDialog(QDialog):
         self.password_input.blockSignals(False)
         self.warn_spin.blockSignals(False)
         self.enabled_chk.blockSignals(False)
+        self.cleanup_src_chk.blockSignals(False)
 
     def save_current_job_fields(self):
         row = self.jobs_list_widget.currentRow()
@@ -330,6 +358,7 @@ class SettingsDialog(QDialog):
         job.password = self.password_input.text()
         job.warn_older_than_hours = self.warn_spin.value()
         job.enabled = self.enabled_chk.isChecked()
+        job.cleanup_source = self.cleanup_src_chk.isChecked()
 
         self.jobs_list_widget.item(row).setText(job.name)
 
@@ -362,7 +391,9 @@ class SettingsDialog(QDialog):
         self.config.log_directory = self.log_dir_input.text()
         self.config.retention = RetentionConfig(
             enabled=self.ret_chk.isChecked(),
-            delete_files_older_than_days=self.ret_days_spin.value()
+            delete_files_older_than_days=self.ret_days_spin.value(),
+            source_cleanup_enabled=self.src_clean_chk.isChecked(),
+            source_delete_files_older_than_days=self.src_clean_days_spin.value()
         )
         self.config.jobs = self.jobs
 
@@ -441,15 +472,37 @@ class BackupWorkerThread(QThread):
                 self.log_signal.emit(warn_msg)
                 log_lines.append(warn_msg)
 
-        # Retention
+        # Retention (destination)
         if self.config.retention.enabled and not self._is_cancelled:
-            self.log_signal.emit("🧹 اجرای فرآیند پاکسازی فایل‌های قدیمی...")
+            self.log_signal.emit("🧹 اجرای فرآیند پاکسازی فایل‌های قدیمی مقصد...")
             for job in self.config.jobs:
                 if job.enabled:
                     clean_res = run_retention_policy(job.destination, self.config.retention.delete_files_older_than_days)
                     if clean_res.files_removed > 0:
-                        ret_msg = f"  • {job.name}: تعداد {clean_res.files_removed} فایل قدیمی حذف شد."
+                        ret_msg = f"  • {job.name}: تعداد {clean_res.files_removed} فایل قدیمی از مقصد حذف شد."
                         self.log_signal.emit(ret_msg)
+                        log_lines.append(ret_msg)
+
+        # Source cleanup (only for jobs that succeeded in this run, and only files verified in destination)
+        if self.config.retention.source_cleanup_enabled and not self._is_cancelled:
+            self.log_signal.emit("🧹 اجرای فرآیند پاکسازی فایل‌های قدیمی مبدا...")
+            succeeded_ids = {r.job.id for r in results if r.success}
+            for job in self.config.jobs:
+                if job.enabled and job.cleanup_source and job.id in succeeded_ids:
+                    clean_res = run_source_cleanup(
+                        job.source,
+                        job.destination,
+                        self.config.retention.source_delete_files_older_than_days
+                    )
+                    if clean_res.files_removed > 0:
+                        freed_mb = clean_res.bytes_freed / (1024 * 1024)
+                        ret_msg = f"  • {job.name}: تعداد {clean_res.files_removed} فایل قدیمی ({freed_mb:.1f} MB) از مبدا حذف شد."
+                        self.log_signal.emit(ret_msg)
+                        log_lines.append(ret_msg)
+                    if clean_res.errors:
+                        err_msg = f"  ! خطای پاکسازی مبدا ({job.name}): {len(clean_res.errors)} خطا (نمونه: {clean_res.errors[0]})"
+                        self.log_signal.emit(err_msg)
+                        log_lines.append(err_msg)
 
         # Save log
         try:
@@ -612,6 +665,10 @@ class DvdBurnSelectDialog(QDialog):
         btn_layout.addWidget(cancel_btn)
         layout.addLayout(btn_layout)
 
+        self.shortcut_mgr = AltShortcutManager(self)
+        self.shortcut_mgr.register(self.burn_btn, "B")
+        self.shortcut_mgr.register(cancel_btn, "C")
+
     def on_accept(self):
         acc_path = self.desktop_week_path / "acc"
         pw_path = self.desktop_week_path / "pw"
@@ -683,6 +740,9 @@ class AboutDialog(QDialog):
         close_btn = QPushButton("بستن")
         close_btn.clicked.connect(self.accept)
         layout.addWidget(close_btn)
+
+        self.shortcut_mgr = AltShortcutManager(self)
+        self.shortcut_mgr.register(close_btn, "C")
 
 
 class MainWindow(QMainWindow):
@@ -769,6 +829,17 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(self.config_btn)
         header_layout.addWidget(self.about_btn)
 
+        self.shortcut_mgr = AltShortcutManager(self)
+        self.shortcut_mgr.register(self.action_btn, "S")
+        self.shortcut_mgr.register(self.config_btn, "C")
+        self.shortcut_mgr.register(self.about_btn, "A")
+        self.shortcut_mgr.register(self.tab_widget.tabBar(), "1", lambda: self.tab_widget.setCurrentIndex(0))
+        self.shortcut_mgr.register(self.tab_widget.tabBar(), "2", lambda: self.tab_widget.setCurrentIndex(1))
+
+        QShortcut(QKeySequence("F1"), self, self.open_about_dialog)
+        QShortcut(QKeySequence("Ctrl+1"), self, lambda: self.tab_widget.setCurrentIndex(0))
+        QShortcut(QKeySequence("Ctrl+2"), self, lambda: self.tab_widget.setCurrentIndex(1))
+
         layout.addWidget(header_card)
 
         # Live Progress Card
@@ -820,19 +891,45 @@ class MainWindow(QMainWindow):
         self.table.setAlternatingRowColors(True)
 
         self.populate_initial_table()
-        layout.addWidget(self.table)
 
-        # Live Log View
+        # Live Log View inside a vertical splitter so it can be resized
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.table)
+
+        log_container = QWidget()
+        log_layout = QVBoxLayout(log_container)
+        log_layout.setContentsMargins(0, 4, 0, 0)
+        log_layout.setSpacing(4)
+
         log_label = QLabel("📋 لاگ زنده سیستم:")
         log_label.setStyleSheet("font-weight: bold; color: #a6adc8;")
-        layout.addWidget(log_label)
+        log_layout.addWidget(log_label)
 
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(110)
-        layout.addWidget(self.log_text)
+        self.log_text.setMinimumHeight(60)
+        log_layout.addWidget(self.log_text)
+
+        splitter.addWidget(log_container)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([360, 150])
+        layout.addWidget(splitter)
 
         self.tab_widget.addTab(tab, "⚙️ پشتیبان‌گیری سرورها")
+
+    def _trigger_dvd_row_button(self, btn_index: int):
+        row = self.dvd_table.currentRow()
+        if row < 0 and self.dvd_table.rowCount() > 0:
+            row = 0
+        if row < 0:
+            return
+        cell_widget = self.dvd_table.cellWidget(row, 4)
+        if cell_widget is None:
+            return
+        buttons = cell_widget.findChildren(QPushButton)
+        if 0 <= btn_index < len(buttons) and buttons[btn_index].isEnabled():
+            buttons[btn_index].click()
 
     def setup_dvd_tab(self):
         tab = QWidget()
@@ -893,6 +990,11 @@ class MainWindow(QMainWindow):
         self.dvd_table.setColumnWidth(0, 80)
         self.dvd_table.setColumnWidth(1, 80)
         self.dvd_table.setColumnWidth(2, 230)
+
+        self.shortcut_mgr.register(self.dvd_cancel_btn, "X")
+        self.shortcut_mgr.register(self.dvd_table, "T")
+        self.shortcut_mgr.register(self.dvd_table, "P", lambda: self._trigger_dvd_row_button(0))
+        self.shortcut_mgr.register(self.dvd_table, "B", lambda: self._trigger_dvd_row_button(1))
         self.dvd_table.setColumnWidth(3, 230)
         self.dvd_table.setColumnWidth(4, 220)
 
